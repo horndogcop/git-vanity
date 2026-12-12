@@ -7,13 +7,13 @@ use wgpu::util::DeviceExt;
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct ShaderParams {
     state: [u32; 5],
-    tail_words: [u32; 16],
-    target: [u32; 5],
+    tail_words: [u32; 64],
+    expected: [u32; 5],
     mask: [u32; 5],
+    num_tail_blocks: u32,
     nonce_word_idx: u32,
     batch_offset_lo: u32,
     batch_offset_hi: u32,
-    _pad: u32,
 }
 
 #[repr(C)]
@@ -121,9 +121,10 @@ impl GpuContext {
     pub fn search(
         &self,
         mid_state: [u32; 5],
-        tail_words: [u32; 16],
+        tail_words: [u32; 64],
+        num_tail_blocks: u32,
         nonce_word_idx: u32,
-        target: [u32; 5],
+        expected: [u32; 5],
         mask: [u32; 5],
         cancel: &Arc<AtomicBool>,
         progress: &Arc<AtomicU64>,
@@ -160,12 +161,12 @@ impl GpuContext {
             let params = ShaderParams {
                 state: mid_state,
                 tail_words,
-                target,
+                expected,
                 mask,
+                num_tail_blocks,
                 nonce_word_idx,
                 batch_offset_lo: offset as u32,
                 batch_offset_hi: (offset >> 32) as u32,
-                _pad: 0,
             };
 
             let param_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -290,7 +291,7 @@ pub fn compile_hex_bitmask(prefix: Option<&str>, suffix: Option<&str>) -> Result
 pub fn prepare_sha1_tail(
     prefix_bytes: &[u8],
     suffix_bytes: &[u8],
-) -> Result<([u32; 5], [u32; 16], u32), String> {
+) -> Result<([u32; 5], [u32; 64], u32, u32), String> {
     let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
 
     let full_blocks = prefix_bytes.len() / 64;
@@ -316,22 +317,24 @@ pub fn prepare_sha1_tail(
     let nonce_word_idx = (rem_prefix.len() / 4) as u32;
     let total_msg_len = prefix_bytes.len() + 16 + suffix_bytes.len();
     let tail_unpadded_len = rem_prefix.len() + 16 + suffix_bytes.len();
+    let num_tail_blocks = ((tail_unpadded_len + 9).div_ceil(64)) as u32;
 
-    if tail_unpadded_len + 9 > 64 {
-        return Err("Commit tail exceeds single 64-byte SHA-1 block; pad prefix to next 64-byte boundary".into());
+    if num_tail_blocks > 4 {
+        return Err("Commit message too long for 4-block GPU tail buffer (> ~220 bytes)".into());
     }
 
-    let mut tail_buf = [0u8; 64];
+    let total_tail_bytes = (num_tail_blocks as usize) * 64;
+    let mut tail_buf = [0u8; 256];
     tail_buf[..rem_prefix.len()].copy_from_slice(rem_prefix);
     let after_nonce = rem_prefix.len() + 16;
     tail_buf[after_nonce..after_nonce + suffix_bytes.len()].copy_from_slice(suffix_bytes);
     tail_buf[after_nonce + suffix_bytes.len()] = 0x80;
 
     let bit_len = (total_msg_len as u64) * 8;
-    tail_buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    tail_buf[total_tail_bytes - 8..total_tail_bytes].copy_from_slice(&bit_len.to_be_bytes());
 
-    let mut tail_words = [0u32; 16];
-    for i in 0..16 {
+    let mut tail_words = [0u32; 64];
+    for i in 0..(num_tail_blocks as usize * 16) {
         let off = i * 4;
         tail_words[i] = u32::from_be_bytes([
             tail_buf[off],
@@ -341,7 +344,7 @@ pub fn prepare_sha1_tail(
         ]);
     }
 
-    Ok((state, tail_words, nonce_word_idx))
+    Ok((state, tail_words, num_tail_blocks, nonce_word_idx))
 }
 
 fn sha1_compress(state: &mut [u32; 5], block: &[u32; 16]) {
@@ -415,10 +418,9 @@ mod tests {
         let nonce = b"00000000deadbeef";
         let suffix = b"\n\nhello\n";
 
-        let (mut state, mut tail_words, nonce_word_idx) =
+        let (mut state, mut tail_words, num_tail_blocks, nonce_word_idx) =
             prepare_sha1_tail(prefix, suffix).unwrap();
 
-        // Inject the 16-byte ASCII hex nonce into the expected tail words
         let idx = nonce_word_idx as usize;
         for i in 0..4 {
             let off = i * 4;
@@ -430,7 +432,11 @@ mod tests {
             ]);
         }
 
-        sha1_compress(&mut state, &tail_words);
+        for blk in 0..(num_tail_blocks as usize) {
+            let mut block = [0u32; 16];
+            block.copy_from_slice(&tail_words[blk * 16..(blk + 1) * 16]);
+            sha1_compress(&mut state, &block);
+        }
 
         let mut gpu_digest = [0u8; 20];
         for (i, word) in state.iter().enumerate() {

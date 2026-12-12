@@ -95,12 +95,13 @@ fn build_aligned_git_object_parts(
     // 1) total Git object prefix length is a multiple of 4 bytes
     // 2) remainder in final 64-byte SHA-1 block + 16-byte nonce + suffix + 9-byte SHA-1 trailer <= 64
     let mut chosen = None;
-    for pad_spaces in 0..128usize {
+    for pad_spaces in 0..64usize {
         let content_len = base_prefix.len() + pad_spaces + nonce_bytes + suffix_bytes.len();
         let git_hdr = format!("commit {content_len}\0");
         let full_prefix_len = git_hdr.len() + base_prefix.len() + pad_spaces;
         let rem_in_block = full_prefix_len % 64;
-        if rem_in_block % 4 == 0 && rem_in_block + nonce_bytes + suffix_bytes.len() + 9 <= 64 {
+        let tail_blocks = (rem_in_block + nonce_bytes + suffix_bytes.len() + 9).div_ceil(64);
+        if rem_in_block % 4 == 0 && tail_blocks <= 4 {
             chosen = Some((git_hdr, pad_spaces));
             break;
         }
@@ -129,7 +130,7 @@ fn search_gpu(
     let gpu = GpuContext::new()?;
     let (full_git_prefix, aligned_content_prefix, suffix_bytes) =
         build_aligned_git_object_parts(commit)?;
-    let (mid_state, tail_words, nonce_word_idx) =
+    let (mid_state, tail_words, num_tail_blocks, nonce_word_idx) =
         prepare_sha1_tail(&full_git_prefix, &suffix_bytes)?;
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -143,6 +144,7 @@ fn search_gpu(
     let winning_nonce = gpu.search(
         mid_state,
         tail_words,
+        num_tail_blocks,
         nonce_word_idx,
         target,
         mask,
