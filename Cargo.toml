@@ -45,3 +45,13 @@ strip = true
 
 [profile.release.build-override]
 opt-level = 3
+
+[dependencies.wgpu]
+version = "24"
+
+[dependencies.pollster]
+version = "0.4"
+
+[dependencies.bytemuck]
+version = "1"
+features = ["derive"]
