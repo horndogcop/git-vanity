@@ -1,7 +1,7 @@
 struct Params {
     state: array<u32, 5>,
     tail_words: array<u32, 16>,
-    target: array<u32, 5>,
+    expected: array<u32, 5>,
     mask: array<u32, 5>,
     nonce_word_idx: u32,
     batch_offset_lo: u32,
@@ -100,11 +100,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h3 = params.state[3] + d;
     let h4 = params.state[4] + e;
 
-    if (((h0 & params.mask[0]) == params.target[0]) &&
-        ((h1 & params.mask[1]) == params.target[1]) &&
-        ((h2 & params.mask[2]) == params.target[2]) &&
-        ((h3 & params.mask[3]) == params.target[3]) &&
-        ((h4 & params.mask[4]) == params.target[4])) {
+    if (((h0 & params.mask[0]) == params.expected[0]) &&
+        ((h1 & params.mask[1]) == params.expected[1]) &&
+        ((h2 & params.mask[2]) == params.expected[2]) &&
+        ((h3 & params.mask[3]) == params.expected[3]) &&
+        ((h4 & params.mask[4]) == params.expected[4])) {
         if (atomicExchange(&result.found, 1u) == 0u) {
             result.nonce_lo = lo;
             result.nonce_hi = hi;
