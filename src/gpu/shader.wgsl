@@ -1,12 +1,12 @@
 struct Params {
     state: array<u32, 5>,
-    tail_words: array<u32, 64>,
     expected: array<u32, 5>,
     mask: array<u32, 5>,
     num_tail_blocks: u32,
     nonce_word_idx: u32,
     batch_offset_lo: u32,
     batch_offset_hi: u32,
+    tail_words: array<u32>,
 };
 
 struct Result {
