@@ -1,0 +1,373 @@
+use bytemuck::{Pod, Zeroable};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ShaderParams {
+    state: [u32; 5],
+    tail_words: [u32; 16],
+    target: [u32; 5],
+    mask: [u32; 5],
+    nonce_word_idx: u32,
+    batch_offset_lo: u32,
+    batch_offset_hi: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ShaderResult {
+    found: u32,
+    nonce_lo: u32,
+    nonce_hi: u32,
+}
+
+pub struct GpuContext {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+impl GpuContext {
+    pub fn new() -> Result<Self, String> {
+        pollster::block_on(Self::init_async())
+    }
+
+    async fn init_async() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
+            ..Default::default()
+        });
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or_else(|| "No compatible Vulkan/GPU adapter found".to_string())?;
+
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("git-vanity-gpu"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::downlevel_defaults(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )
+            .await
+            .map_err(|e| format!("Failed to create GPU device: {e}"))?;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sha1-vanity-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sha1-bind-group-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sha1-pipeline-layout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sha1-compute-pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            bind_group_layout,
+        })
+    }
+
+    pub fn search(
+        &self,
+        mid_state: [u32; 5],
+        tail_words: [u32; 16],
+        nonce_word_idx: u32,
+        target: [u32; 5],
+        mask: [u32; 5],
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<String> {
+        const WORKGROUPS: u32 = 16_384;
+        const THREADS_PER_GROUP: u64 = 256;
+        const BATCH_SIZE: u64 = (WORKGROUPS as u64) * THREADS_PER_GROUP;
+
+        let result_init = ShaderResult {
+            found: 0,
+            nonce_lo: 0,
+            nonce_hi: 0,
+        };
+
+        let result_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("result-buffer"),
+            contents: bytemuck::bytes_of(&result_init),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+
+        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("staging-buffer"),
+            size: std::mem::size_of::<ShaderResult>() as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut offset: u64 = 0;
+
+        while !cancel.load(Ordering::Relaxed) {
+            let params = ShaderParams {
+                state: mid_state,
+                tail_words,
+                target,
+                mask,
+                nonce_word_idx,
+                batch_offset_lo: offset as u32,
+                batch_offset_hi: (offset >> 32) as u32,
+                _pad: 0,
+            };
+
+            let param_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("param-buffer"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sha1-bind-group"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: param_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: result_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sha1-encoder"),
+                });
+
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sha1-pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.pipeline);
+                cpass.set_bind_group(0, &bind_group, &[]);
+                cpass.dispatch_workgroups(WORKGROUPS, 1, 1);
+            }
+
+            encoder.copy_buffer_to_buffer(
+                &result_buf,
+                0,
+                &staging_buf,
+                0,
+                std::mem::size_of::<ShaderResult>() as u64,
+            );
+
+            self.queue.submit(Some(encoder.finish()));
+
+            let slice = staging_buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            self.device.poll(wgpu::Maintain::Wait);
+
+            if rx.recv().ok().and_then(Result::ok).is_some() {
+                let data = slice.get_mapped_range();
+                let res: &ShaderResult = bytemuck::from_bytes(&data);
+                if res.found != 0 {
+                    let winning_nonce = ((res.nonce_hi as u64) << 32) | (res.nonce_lo as u64);
+                    drop(data);
+                    staging_buf.unmap();
+                    cancel.store(true, Ordering::Relaxed);
+                    return Some(format!("{winning_nonce:016x}"));
+                }
+                drop(data);
+            }
+            staging_buf.unmap();
+
+            offset = offset.wrapping_add(BATCH_SIZE);
+        }
+
+        None
+    }
+}
+
+pub fn compile_hex_bitmask(prefix: Option<&str>, suffix: Option<&str>) -> Result<([u32; 5], [u32; 5]), String> {
+    let mut target = [0u32; 5];
+    let mut mask = [0u32; 5];
+
+    if let Some(p) = prefix {
+        if p.len() > 40 {
+            return Err("Prefix cannot exceed 40 hex characters".into());
+        }
+        for (idx, ch) in p.chars().enumerate() {
+            if ch == 'x' || ch == 'X' || ch == '?' {
+                continue;
+            }
+            let nibble = ch.to_digit(16).ok_or_else(|| format!("Invalid hex char: {ch}"))?;
+            let word = idx / 8;
+            let shift = 28 - (idx % 8) * 4;
+            target[word] |= nibble << shift;
+            mask[word] |= 0xf << shift;
+        }
+    }
+
+    if let Some(s) = suffix {
+        if s.len() > 40 {
+            return Err("Suffix cannot exceed 40 hex characters".into());
+        }
+        let start = 40 - s.len();
+        for (offset, ch) in s.chars().enumerate() {
+            if ch == 'x' || ch == 'X' || ch == '?' {
+                continue;
+            }
+            let nibble = ch.to_digit(16).ok_or_else(|| format!("Invalid hex char: {ch}"))?;
+            let idx = start + offset;
+            let word = idx / 8;
+            let shift = 28 - (idx % 8) * 4;
+            target[word] |= nibble << shift;
+            mask[word] |= 0xf << shift;
+        }
+    }
+
+    Ok((target, mask))
+}
+
+pub fn prepare_sha1_tail(
+    prefix_bytes: &[u8],
+    suffix_bytes: &[u8],
+) -> Result<([u32; 5], [u32; 16], u32), String> {
+    let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+
+    let full_blocks = prefix_bytes.len() / 64;
+    for b in 0..full_blocks {
+        let mut block = [0u32; 16];
+        for i in 0..16 {
+            let off = b * 64 + i * 4;
+            block[i] = u32::from_be_bytes([
+                prefix_bytes[off],
+                prefix_bytes[off + 1],
+                prefix_bytes[off + 2],
+                prefix_bytes[off + 3],
+            ]);
+        }
+        sha1_compress(&mut state, &block);
+    }
+
+    let rem_prefix = &prefix_bytes[full_blocks * 64..];
+    if rem_prefix.len() % 4 != 0 {
+        return Err("Prefix remainder before 16-byte nonce must be 4-byte aligned".into());
+    }
+
+    let nonce_word_idx = (rem_prefix.len() / 4) as u32;
+    let total_msg_len = prefix_bytes.len() + 16 + suffix_bytes.len();
+    let tail_unpadded_len = rem_prefix.len() + 16 + suffix_bytes.len();
+
+    if tail_unpadded_len + 9 > 64 {
+        return Err("Commit tail exceeds single 64-byte SHA-1 block; pad prefix to next 64-byte boundary".into());
+    }
+
+    let mut tail_buf = [0u8; 64];
+    tail_buf[..rem_prefix.len()].copy_from_slice(rem_prefix);
+    let after_nonce = rem_prefix.len() + 16;
+    tail_buf[after_nonce..after_nonce + suffix_bytes.len()].copy_from_slice(suffix_bytes);
+    tail_buf[after_nonce + suffix_bytes.len()] = 0x80;
+
+    let bit_len = (total_msg_len as u64) * 8;
+    tail_buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+
+    let mut tail_words = [0u32; 16];
+    for i in 0..16 {
+        let off = i * 4;
+        tail_words[i] = u32::from_be_bytes([
+            tail_buf[off],
+            tail_buf[off + 1],
+            tail_buf[off + 2],
+            tail_buf[off + 3],
+        ]);
+    }
+
+    Ok((state, tail_words, nonce_word_idx))
+}
+
+fn sha1_compress(state: &mut [u32; 5], block: &[u32; 16]) {
+    let mut w = [0u32; 80];
+    w[..16].copy_from_slice(block);
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    for (i, &word) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | ((!b) & d), 0x5a827999u32),
+            20..=39 => (b ^ c ^ d, 0x6ed9eba1u32),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32),
+            _ => (b ^ c ^ d, 0xca62c1d6u32),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(word);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+}
