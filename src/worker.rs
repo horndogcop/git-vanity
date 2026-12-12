@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::commit::CommitObject;
-use crate::gpu::{compile_hex_bitmask, prepare_sha1_tail, GpuContext};
+use crate::gpu::{compile_hex_bitmask, prepare_sha1_tail, GpuContext, GpuSearchJob};
 use crate::hasher::IncrementalHasher;
 use crate::nonce::{generate_nonce, nonce_len};
 use crate::pattern::{MatchPosition, Pattern};
@@ -85,9 +85,9 @@ fn pattern_to_gpu_bitmask(
 
 /// Prepare Git object bytes (`commit <len>\0` + headers + padded `x-nonce `)
 /// so the 16-byte hex nonce is 4-byte aligned and fits in a single final 64-byte SHA-1 block.
-fn build_aligned_git_object_parts(
-    commit: &CommitObject,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+type AlignedGitParts = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+fn build_aligned_git_object_parts(commit: &CommitObject) -> Result<AlignedGitParts, String> {
     let (base_prefix, suffix_bytes) = build_commit_parts(commit);
     let nonce_bytes = 16usize;
 
@@ -107,8 +107,9 @@ fn build_aligned_git_object_parts(
         }
     }
 
-    let (git_hdr, pad_spaces) = chosen
-        .ok_or_else(|| "Could not align commit object to 64-byte SHA-1 block boundary".to_string())?;
+    let (git_hdr, pad_spaces) = chosen.ok_or_else(|| {
+        "Could not align commit object to 64-byte SHA-1 block boundary".to_string()
+    })?;
 
     let mut aligned_content_prefix = base_prefix;
     aligned_content_prefix.extend(std::iter::repeat_n(b' ', pad_spaces));
@@ -141,24 +142,20 @@ fn search_gpu(
         cancel_timeout.store(true, Ordering::Relaxed);
     });
 
-    let winning_nonce = gpu.search(
+    let job = GpuSearchJob {
         mid_state,
-        tail_words,
+        tail_words: &tail_words,
         num_tail_blocks,
         nonce_word_idx,
-        target,
+        expected: target,
         mask,
-        &cancel,
-        &progress,
-        config.max_attempts,
-    );
+        max_attempts: config.max_attempts,
+    };
+    let winning_nonce = gpu.search(&job, &cancel, &progress);
 
     if let Some(nonce_hex) = winning_nonce {
-        let content = assemble_content(
-            &aligned_content_prefix,
-            nonce_hex.as_bytes(),
-            &suffix_bytes,
-        );
+        let content =
+            assemble_content(&aligned_content_prefix, nonce_hex.as_bytes(), &suffix_bytes);
         let mut full_obj = format!("commit {}\0", content.len()).into_bytes();
         full_obj.extend_from_slice(&content);
 

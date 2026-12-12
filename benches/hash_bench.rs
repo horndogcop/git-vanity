@@ -159,7 +159,7 @@ fn end_to_end(c: &mut Criterion) {
 
             // Hash
             let mut hasher = prefix_state.clone();
-            hasher.update(&nonce);
+            hasher.update(nonce);
             hasher.update(suffix);
             let hash: [u8; 20] = hasher.finalize().into();
 

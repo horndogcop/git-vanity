@@ -3,11 +3,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
+/// Precomputed SHA-1 state and tail words: (mid_state, tail_words, num_tail_blocks, nonce_word_idx).
+pub type PreparedTail = ([u32; 5], Vec<u32>, u32, u32);
+
+/// Parameters for a GPU vanity hash search job.
+pub struct GpuSearchJob<'a> {
+    pub mid_state: [u32; 5],
+    pub tail_words: &'a [u32],
+    pub num_tail_blocks: u32,
+    pub nonce_word_idx: u32,
+    pub expected: [u32; 5],
+    pub mask: [u32; 5],
+    pub max_attempts: Option<u64>,
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct ShaderParams {
+struct ShaderHeader {
     state: [u32; 5],
-    tail_words: [u32; 64],
     expected: [u32; 5],
     mask: [u32; 5],
     num_tail_blocks: u32,
@@ -120,15 +133,9 @@ impl GpuContext {
 
     pub fn search(
         &self,
-        mid_state: [u32; 5],
-        tail_words: [u32; 64],
-        num_tail_blocks: u32,
-        nonce_word_idx: u32,
-        expected: [u32; 5],
-        mask: [u32; 5],
+        job: &GpuSearchJob<'_>,
         cancel: &Arc<AtomicBool>,
         progress: &Arc<AtomicU64>,
-        max_attempts: Option<u64>,
     ) -> Option<String> {
         const WORKGROUPS: u32 = 16_384;
         const THREADS_PER_GROUP: u64 = 256;
@@ -140,11 +147,13 @@ impl GpuContext {
             nonce_hi: 0,
         };
 
-        let result_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("result-buffer"),
-            contents: bytemuck::bytes_of(&result_init),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
+        let result_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("result-buffer"),
+                contents: bytemuck::bytes_of(&result_init),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
 
         let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("staging-buffer"),
@@ -156,24 +165,33 @@ impl GpuContext {
         let mut offset: u64 = 0;
 
         while !cancel.load(Ordering::Relaxed)
-            && !max_attempts.is_some_and(|m| progress.load(Ordering::Relaxed) >= m)
+            && !job
+                .max_attempts
+                .is_some_and(|m| progress.load(Ordering::Relaxed) >= m)
         {
-            let params = ShaderParams {
-                state: mid_state,
-                tail_words,
-                expected,
-                mask,
-                num_tail_blocks,
-                nonce_word_idx,
+            let header = ShaderHeader {
+                state: job.mid_state,
+                expected: job.expected,
+                mask: job.mask,
+                num_tail_blocks: job.num_tail_blocks,
+                nonce_word_idx: job.nonce_word_idx,
                 batch_offset_lo: offset as u32,
                 batch_offset_hi: (offset >> 32) as u32,
             };
 
-            let param_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("param-buffer"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+            let mut param_bytes = Vec::with_capacity(
+                std::mem::size_of::<ShaderHeader>() + std::mem::size_of_val(job.tail_words),
+            );
+            param_bytes.extend_from_slice(bytemuck::bytes_of(&header));
+            param_bytes.extend_from_slice(bytemuck::cast_slice(job.tail_words));
+
+            let param_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("param-buffer"),
+                    contents: &param_bytes,
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
 
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sha1-bind-group"),
@@ -247,7 +265,10 @@ impl GpuContext {
     }
 }
 
-pub fn compile_hex_bitmask(prefix: Option<&str>, suffix: Option<&str>) -> Result<([u32; 5], [u32; 5]), String> {
+pub fn compile_hex_bitmask(
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+) -> Result<([u32; 5], [u32; 5]), String> {
     let mut target = [0u32; 5];
     let mut mask = [0u32; 5];
 
@@ -259,7 +280,9 @@ pub fn compile_hex_bitmask(prefix: Option<&str>, suffix: Option<&str>) -> Result
             if ch == 'x' || ch == 'X' || ch == '?' {
                 continue;
             }
-            let nibble = ch.to_digit(16).ok_or_else(|| format!("Invalid hex char: {ch}"))?;
+            let nibble = ch
+                .to_digit(16)
+                .ok_or_else(|| format!("Invalid hex char: {ch}"))?;
             let word = idx / 8;
             let shift = 28 - (idx % 8) * 4;
             target[word] |= nibble << shift;
@@ -276,7 +299,9 @@ pub fn compile_hex_bitmask(prefix: Option<&str>, suffix: Option<&str>) -> Result
             if ch == 'x' || ch == 'X' || ch == '?' {
                 continue;
             }
-            let nibble = ch.to_digit(16).ok_or_else(|| format!("Invalid hex char: {ch}"))?;
+            let nibble = ch
+                .to_digit(16)
+                .ok_or_else(|| format!("Invalid hex char: {ch}"))?;
             let idx = start + offset;
             let word = idx / 8;
             let shift = 28 - (idx % 8) * 4;
@@ -288,18 +313,15 @@ pub fn compile_hex_bitmask(prefix: Option<&str>, suffix: Option<&str>) -> Result
     Ok((target, mask))
 }
 
-pub fn prepare_sha1_tail(
-    prefix_bytes: &[u8],
-    suffix_bytes: &[u8],
-) -> Result<([u32; 5], [u32; 64], u32, u32), String> {
+pub fn prepare_sha1_tail(prefix_bytes: &[u8], suffix_bytes: &[u8]) -> Result<PreparedTail, String> {
     let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
 
     let full_blocks = prefix_bytes.len() / 64;
     for b in 0..full_blocks {
         let mut block = [0u32; 16];
-        for i in 0..16 {
+        for (i, word) in block.iter_mut().enumerate() {
             let off = b * 64 + i * 4;
-            block[i] = u32::from_be_bytes([
+            *word = u32::from_be_bytes([
                 prefix_bytes[off],
                 prefix_bytes[off + 1],
                 prefix_bytes[off + 2],
@@ -310,7 +332,7 @@ pub fn prepare_sha1_tail(
     }
 
     let rem_prefix = &prefix_bytes[full_blocks * 64..];
-    if rem_prefix.len() % 4 != 0 {
+    if !rem_prefix.len().is_multiple_of(4) {
         return Err("Prefix remainder before 16-byte nonce must be 4-byte aligned".into());
     }
 
@@ -319,12 +341,8 @@ pub fn prepare_sha1_tail(
     let tail_unpadded_len = rem_prefix.len() + 16 + suffix_bytes.len();
     let num_tail_blocks = ((tail_unpadded_len + 9).div_ceil(64)) as u32;
 
-    if num_tail_blocks > 4 {
-        return Err("Commit message too long for 4-block GPU tail buffer (> ~220 bytes)".into());
-    }
-
     let total_tail_bytes = (num_tail_blocks as usize) * 64;
-    let mut tail_buf = [0u8; 256];
+    let mut tail_buf = vec![0u8; total_tail_bytes];
     tail_buf[..rem_prefix.len()].copy_from_slice(rem_prefix);
     let after_nonce = rem_prefix.len() + 16;
     tail_buf[after_nonce..after_nonce + suffix_bytes.len()].copy_from_slice(suffix_bytes);
@@ -333,10 +351,10 @@ pub fn prepare_sha1_tail(
     let bit_len = (total_msg_len as u64) * 8;
     tail_buf[total_tail_bytes - 8..total_tail_bytes].copy_from_slice(&bit_len.to_be_bytes());
 
-    let mut tail_words = [0u32; 64];
-    for i in 0..(num_tail_blocks as usize * 16) {
+    let mut tail_words = vec![0u32; (num_tail_blocks as usize) * 16];
+    for (i, word) in tail_words.iter_mut().enumerate() {
         let off = i * 4;
-        tail_words[i] = u32::from_be_bytes([
+        *word = u32::from_be_bytes([
             tail_buf[off],
             tail_buf[off + 1],
             tail_buf[off + 2],
@@ -412,24 +430,20 @@ mod tests {
 
     #[test]
     fn test_prepare_sha1_tail_matches_reference_sha1() {
-        // Construct a 4-byte-aligned prefix spanning > 1 SHA-1 block (64 bytes)
-        let prefix = b"commit 128\0tree 0123456789abcdef0123456789abcdef01234567\nauthor A <a@b> 1 +0\nx-nonce    ";
+        let prefix = b"commit 512\0tree 0123456789abcdef0123456789abcdef01234567\nauthor A <a@b> 1 +0\nx-nonce    ";
         assert_eq!(prefix.len() % 4, 0);
         let nonce = b"00000000deadbeef";
-        let suffix = b"\n\nhello\n";
+        let suffix = format!("\n\n{}\n", "x".repeat(450)).into_bytes();
 
         let (mut state, mut tail_words, num_tail_blocks, nonce_word_idx) =
-            prepare_sha1_tail(prefix, suffix).unwrap();
+            prepare_sha1_tail(prefix, &suffix).unwrap();
+        assert!(num_tail_blocks >= 8);
 
         let idx = nonce_word_idx as usize;
         for i in 0..4 {
             let off = i * 4;
-            tail_words[idx + i] = u32::from_be_bytes([
-                nonce[off],
-                nonce[off + 1],
-                nonce[off + 2],
-                nonce[off + 3],
-            ]);
+            tail_words[idx + i] =
+                u32::from_be_bytes([nonce[off], nonce[off + 1], nonce[off + 2], nonce[off + 3]]);
         }
 
         for blk in 0..(num_tail_blocks as usize) {
@@ -443,11 +457,10 @@ mod tests {
             gpu_digest[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
         }
 
-        // Compare against standard Sha1 crate over the full message
         let mut full = Vec::new();
         full.extend_from_slice(prefix);
         full.extend_from_slice(nonce);
-        full.extend_from_slice(suffix);
+        full.extend_from_slice(&suffix);
         let ref_digest: [u8; 20] = Sha1::digest(&full).into();
 
         assert_eq!(gpu_digest, ref_digest);
