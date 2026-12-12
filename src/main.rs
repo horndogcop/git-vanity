@@ -2,6 +2,7 @@
 
 mod commit;
 mod git;
+mod gpu_worker;
 mod hasher;
 mod nonce;
 mod pattern;
@@ -83,6 +84,10 @@ struct Cli {
     /// Pick a random preset
     #[arg(short = 'r', long)]
     random: bool,
+
+    /// Use Vulkan/wgpu GPU compute acceleration
+    #[arg(long)]
+    gpu: bool,
 }
 
 /// Application error with exit code mapping (railway-oriented error handling).
@@ -250,6 +255,7 @@ fn run() -> Result<(), AppError> {
         max_attempts: cli.max_attempts,
         timeout_ms: cli.timeout,
         position,
+        use_gpu: cli.gpu,
     };
 
     // Progress bar only for patterns expected to take > 0.5s
