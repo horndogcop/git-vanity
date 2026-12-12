@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn test_prepare_sha1_tail_matches_reference_sha1() {
         // Construct a 4-byte-aligned prefix spanning > 1 SHA-1 block (64 bytes)
-        let prefix = b"commit 128\0tree 0123456789abcdef0123456789abcdef01234567\nauthor A <a@b> 1 +0\nx-nonce   ";
+        let prefix = b"commit 128\0tree 0123456789abcdef0123456789abcdef01234567\nauthor A <a@b> 1 +0\nx-nonce    ";
         assert_eq!(prefix.len() % 4, 0);
         let nonce = b"00000000deadbeef";
         let suffix = b"\n\nhello\n";
