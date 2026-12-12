@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::commit::CommitObject;
-use crate::gpu_worker::{compile_hex_bitmask, prepare_sha1_tail, GpuContext};
+use crate::gpu::{compile_hex_bitmask, prepare_sha1_tail, GpuContext};
 use crate::hasher::IncrementalHasher;
 use crate::nonce::{generate_nonce, nonce_len};
 use crate::pattern::{MatchPosition, Pattern};

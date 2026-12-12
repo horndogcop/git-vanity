@@ -2,7 +2,7 @@
 
 mod commit;
 mod git;
-mod gpu_worker;
+mod gpu;
 mod hasher;
 mod nonce;
 mod pattern;
