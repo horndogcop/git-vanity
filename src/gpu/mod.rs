@@ -371,3 +371,72 @@ fn sha1_compress(state: &mut [u32; 5], block: &[u32; 16]) {
     state[3] = state[3].wrapping_add(d);
     state[4] = state[4].wrapping_add(e);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha1::{Digest, Sha1};
+
+    #[test]
+    fn test_compile_hex_bitmask_prefix_and_suffix() {
+        let (target, mask) = compile_hex_bitmask(Some("cafe"), Some("dead")).unwrap();
+        assert_eq!(target[0], 0xcafe_0000);
+        assert_eq!(mask[0], 0xffff_0000);
+        assert_eq!(target[4], 0x0000_dead);
+        assert_eq!(mask[4], 0x0000_ffff);
+    }
+
+    #[test]
+    fn test_compile_hex_bitmask_wildcards() {
+        let (target, mask) = compile_hex_bitmask(Some("c?fX"), None).unwrap();
+        assert_eq!(target[0], 0xc0f0_0000);
+        assert_eq!(mask[0], 0xf0f0_0000);
+    }
+
+    #[test]
+    fn test_compile_hex_bitmask_rejects_invalid() {
+        assert!(compile_hex_bitmask(Some("zzzz"), None).is_err());
+        assert!(compile_hex_bitmask(Some(&"a".repeat(41)), None).is_err());
+        assert!(compile_hex_bitmask(None, Some(&"b".repeat(41))).is_err());
+    }
+
+    #[test]
+    fn test_prepare_sha1_tail_matches_reference_sha1() {
+        // Construct a 4-byte-aligned prefix spanning > 1 SHA-1 block (64 bytes)
+        let prefix = b"commit 128\0tree 0123456789abcdef0123456789abcdef01234567\nauthor A <a@b> 1 +0\nx-nonce   ";
+        assert_eq!(prefix.len() % 4, 0);
+        let nonce = b"00000000deadbeef";
+        let suffix = b"\n\nhello\n";
+
+        let (mut state, mut tail_words, nonce_word_idx) =
+            prepare_sha1_tail(prefix, suffix).unwrap();
+
+        // Inject the 16-byte ASCII hex nonce into the expected tail words
+        let idx = nonce_word_idx as usize;
+        for i in 0..4 {
+            let off = i * 4;
+            tail_words[idx + i] = u32::from_be_bytes([
+                nonce[off],
+                nonce[off + 1],
+                nonce[off + 2],
+                nonce[off + 3],
+            ]);
+        }
+
+        sha1_compress(&mut state, &tail_words);
+
+        let mut gpu_digest = [0u8; 20];
+        for (i, word) in state.iter().enumerate() {
+            gpu_digest[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+
+        // Compare against standard Sha1 crate over the full message
+        let mut full = Vec::new();
+        full.extend_from_slice(prefix);
+        full.extend_from_slice(nonce);
+        full.extend_from_slice(suffix);
+        let ref_digest: [u8; 20] = Sha1::digest(&full).into();
+
+        assert_eq!(gpu_digest, ref_digest);
+    }
+}
