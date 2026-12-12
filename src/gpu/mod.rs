@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -126,6 +126,8 @@ impl GpuContext {
         target: [u32; 5],
         mask: [u32; 5],
         cancel: &Arc<AtomicBool>,
+        progress: &Arc<AtomicU64>,
+        max_attempts: Option<u64>,
     ) -> Option<String> {
         const WORKGROUPS: u32 = 16_384;
         const THREADS_PER_GROUP: u64 = 256;
@@ -152,7 +154,9 @@ impl GpuContext {
 
         let mut offset: u64 = 0;
 
-        while !cancel.load(Ordering::Relaxed) {
+        while !cancel.load(Ordering::Relaxed)
+            && !max_attempts.is_some_and(|m| progress.load(Ordering::Relaxed) >= m)
+        {
             let params = ShaderParams {
                 state: mid_state,
                 tail_words,
@@ -223,6 +227,8 @@ impl GpuContext {
                 let res: &ShaderResult = bytemuck::from_bytes(&data);
                 if res.found != 0 {
                     let winning_nonce = ((res.nonce_hi as u64) << 32) | (res.nonce_lo as u64);
+                    let batch_attempts = (winning_nonce.saturating_sub(offset) + 1).min(BATCH_SIZE);
+                    progress.fetch_add(batch_attempts, Ordering::Relaxed);
                     drop(data);
                     staging_buf.unmap();
                     cancel.store(true, Ordering::Relaxed);
@@ -231,6 +237,7 @@ impl GpuContext {
                 drop(data);
             }
             staging_buf.unmap();
+            progress.fetch_add(BATCH_SIZE, Ordering::Relaxed);
 
             offset = offset.wrapping_add(BATCH_SIZE);
         }

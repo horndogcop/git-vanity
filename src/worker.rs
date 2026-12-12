@@ -140,7 +140,6 @@ fn search_gpu(
         cancel_timeout.store(true, Ordering::Relaxed);
     });
 
-    // Note: each dispatch in GpuContext::search evaluates 16,384 * 256 = 4,194,304 hashes
     let winning_nonce = gpu.search(
         mid_state,
         tail_words,
@@ -148,6 +147,8 @@ fn search_gpu(
         target,
         mask,
         &cancel,
+        &progress,
+        config.max_attempts,
     );
 
     if let Some(nonce_hex) = winning_nonce {
@@ -161,7 +162,7 @@ fn search_gpu(
 
         use sha1::{Digest, Sha1};
         let digest = Sha1::digest(&full_obj);
-        let total = progress.load(Ordering::Relaxed).max(4_194_304);
+        let total = progress.load(Ordering::Relaxed);
         Ok(SearchResult {
             content,
             hash_hex: hex::encode(digest),
