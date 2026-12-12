@@ -26,7 +26,7 @@ regex = "1"
 ctrlc = "3"
 
 [features]
-default = ["sha1-asm"]
+default = []
 sha1-asm = ["sha1/asm"]
 
 [dev-dependencies]
