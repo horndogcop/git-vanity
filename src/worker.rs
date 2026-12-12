@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::commit::CommitObject;
+use crate::gpu_worker::{compile_hex_bitmask, prepare_sha1_tail, GpuContext};
 use crate::hasher::IncrementalHasher;
 use crate::nonce::{generate_nonce, nonce_len};
 use crate::pattern::{MatchPosition, Pattern};
@@ -23,6 +24,7 @@ pub struct WorkerConfig {
     pub max_attempts: Option<u64>,
     pub timeout_ms: u64,
     pub position: MatchPosition,
+    pub use_gpu: bool,
 }
 
 /// Build prefix and suffix byte vectors from a commit using iterator chains.
@@ -60,36 +62,150 @@ fn should_stop(found: &AtomicBool, total: &AtomicU64, max: Option<u64>) -> bool 
     found.load(Ordering::Relaxed) || max.is_some_and(|m| total.load(Ordering::Relaxed) >= m)
 }
 
-/// Multi-threaded brute-force coordinator.
-///
-/// Uses IncrementalHasher (immutable, clone-based) for FP-clean iterator chains,
-/// shared AtomicBool for fast cross-thread cancellation,
-/// and AtomicU64 for lock-free attempt counting.
-///
-/// The hot loop uses `from_fn` to produce batch ranges lazily,
-/// then `find_map` to scan each batch for a match.
+/// Convert supported Pattern + MatchPosition into a 160-bit (target, mask) pair for the GPU shader.
+fn pattern_to_gpu_bitmask(
+    pattern: &Pattern,
+    position: MatchPosition,
+) -> Option<([u32; 5], [u32; 5])> {
+    match pattern {
+        Pattern::Prefix(nibbles) => {
+            let hex_str: String = nibbles
+                .iter()
+                .map(|n| char::from_digit(*n as u32, 16).unwrap())
+                .collect();
+            match position {
+                MatchPosition::Start => compile_hex_bitmask(Some(&hex_str), None).ok(),
+                MatchPosition::End => compile_hex_bitmask(None, Some(&hex_str)).ok(),
+                MatchPosition::Contains => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Prepare Git object bytes (`commit <len>\0` + headers + padded `x-nonce `)
+/// so the 16-byte hex nonce is 4-byte aligned and fits in a single final 64-byte SHA-1 block.
+fn build_aligned_git_object_parts(
+    commit: &CommitObject,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    let (base_prefix, suffix_bytes) = build_commit_parts(commit);
+    let nonce_bytes = 16usize;
+
+    // Find padding spaces after `x-nonce ` (valid in Git commit headers) so that:
+    // 1) total Git object prefix length is a multiple of 4 bytes
+    // 2) remainder in final 64-byte SHA-1 block + 16-byte nonce + suffix + 9-byte SHA-1 trailer <= 64
+    let mut chosen = None;
+    for pad_spaces in 0..128usize {
+        let content_len = base_prefix.len() + pad_spaces + nonce_bytes + suffix_bytes.len();
+        let git_hdr = format!("commit {content_len}\0");
+        let full_prefix_len = git_hdr.len() + base_prefix.len() + pad_spaces;
+        let rem_in_block = full_prefix_len % 64;
+        if rem_in_block % 4 == 0 && rem_in_block + nonce_bytes + suffix_bytes.len() + 9 <= 64 {
+            chosen = Some((git_hdr, pad_spaces));
+            break;
+        }
+    }
+
+    let (git_hdr, pad_spaces) = chosen
+        .ok_or_else(|| "Could not align commit object to 64-byte SHA-1 block boundary".to_string())?;
+
+    let mut aligned_content_prefix = base_prefix;
+    aligned_content_prefix.extend(std::iter::repeat_n(b' ', pad_spaces));
+
+    let mut full_git_prefix = git_hdr.into_bytes();
+    full_git_prefix.extend_from_slice(&aligned_content_prefix);
+
+    Ok((full_git_prefix, aligned_content_prefix, suffix_bytes))
+}
+
+/// GPU-accelerated search using Vulkan / wgpu.
+fn search_gpu(
+    commit: &CommitObject,
+    target: [u32; 5],
+    mask: [u32; 5],
+    config: &WorkerConfig,
+    progress: Arc<AtomicU64>,
+) -> Result<SearchResult, String> {
+    let gpu = GpuContext::new()?;
+    let (full_git_prefix, aligned_content_prefix, suffix_bytes) =
+        build_aligned_git_object_parts(commit)?;
+    let (mid_state, tail_words, nonce_word_idx) =
+        prepare_sha1_tail(&full_git_prefix, &suffix_bytes)?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_timeout = Arc::clone(&cancel);
+    let timeout_ms = config.timeout_ms;
+    thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(timeout_ms));
+        cancel_timeout.store(true, Ordering::Relaxed);
+    });
+
+    // Note: each dispatch in GpuContext::search evaluates 16,384 * 256 = 4,194,304 hashes
+    let winning_nonce = gpu.search(
+        mid_state,
+        tail_words,
+        nonce_word_idx,
+        target,
+        mask,
+        &cancel,
+    );
+
+    if let Some(nonce_hex) = winning_nonce {
+        let content = assemble_content(
+            &aligned_content_prefix,
+            nonce_hex.as_bytes(),
+            &suffix_bytes,
+        );
+        let mut full_obj = format!("commit {}\0", content.len()).into_bytes();
+        full_obj.extend_from_slice(&content);
+
+        use sha1::{Digest, Sha1};
+        let digest = Sha1::digest(&full_obj);
+        let total = progress.load(Ordering::Relaxed).max(4_194_304);
+        Ok(SearchResult {
+            content,
+            hash_hex: hex::encode(digest),
+            total_attempts: total,
+        })
+    } else {
+        let total = progress.load(Ordering::Relaxed);
+        Err(format!(
+            "No GPU match found after {} attempts (timeout reached)",
+            total
+        ))
+    }
+}
+
+/// Multi-threaded brute-force coordinator (dispatches to Vulkan GPU if enabled and supported).
 pub fn search(
     commit: &CommitObject,
     pattern: &Pattern,
     config: &WorkerConfig,
     progress: Option<Arc<AtomicU64>>,
 ) -> Result<SearchResult, String> {
+    let total_attempts = progress.unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+
+    if config.use_gpu {
+        if let Some((target, mask)) = pattern_to_gpu_bitmask(pattern, config.position) {
+            match search_gpu(commit, target, mask, config, Arc::clone(&total_attempts)) {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    eprintln!("Warning: GPU search unavailable ({err}), falling back to CPU...");
+                }
+            }
+        }
+    }
+
     let (prefix_bytes, suffix_bytes) = build_commit_parts(commit);
     let incremental = IncrementalHasher::new(&prefix_bytes, &suffix_bytes, nonce_len());
 
-    // Shared state — use caller's counter if provided (for progress reporting)
     let found = Arc::new(AtomicBool::new(false));
-    let has_progress = progress.is_some();
-    let total_attempts = progress.unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
-
-    // Larger batch when no progress reporting — fewer atomic ops
-    let batch_size: u64 = if has_progress { 65536 } else { 262144 };
+    let batch_size: u64 = 65536;
 
     let pattern = pattern.clone();
     let max_attempts = config.max_attempts;
     let position = config.position;
 
-    // Spawn workers: map thread IDs → JoinHandles
     let handles: Vec<_> = (0..config.threads)
         .map(|tid| {
             let found = Arc::clone(&found);
@@ -102,7 +218,6 @@ pub fn search(
             thread::spawn(move || {
                 let mut batch_start: u64 = 0;
 
-                // from_fn produces batch ranges lazily until stop signal
                 std::iter::from_fn(|| {
                     if should_stop(&found, &total_attempts, max_attempts) {
                         return None;
@@ -133,7 +248,6 @@ pub fn search(
         })
         .collect();
 
-    // Timeout thread
     let found_for_timeout = Arc::clone(&found);
     let timeout_ms = config.timeout_ms;
     let _timeout = thread::spawn(move || {
@@ -141,7 +255,6 @@ pub fn search(
         found_for_timeout.store(true, Ordering::Relaxed);
     });
 
-    // Collect: find the first Some result
     let attempts = &total_attempts;
     let result = handles
         .into_iter()
