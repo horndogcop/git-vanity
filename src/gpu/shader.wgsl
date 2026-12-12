@@ -15,7 +15,7 @@ struct Result {
     nonce_hi: u32,
 };
 
-@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(0) var<storage, read> params: Params;
 @group(0) @binding(1) var<storage, read_write> result: Result;
 
 fn rotl(x: u32, n: u32) -> u32 {

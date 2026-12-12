@@ -76,7 +76,7 @@ impl GpuContext {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -171,7 +171,7 @@ impl GpuContext {
             let param_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("param-buffer"),
                 contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
+                usage: wgpu::BufferUsages::STORAGE,
             });
 
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
